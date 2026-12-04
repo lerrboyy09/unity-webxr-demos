@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<!--
+  PHYSICS LAB — WebXR VR physics interaction demo (Three.js r160)
+  ---------------------------------------------------------------
+  Latihan Unity/VR dev #2 — versi WebXR (Sayid putuskan lanjut di web
+  saja; Unity Editor tidak bisa diinstal di laptopnya).
+  Skill: ELITE UNITY & VR/XR DEVELOPMENT ENGINEER (workflow 7 fase,
+  SOLID, performance VR, debugging sistematis).
+  Konsep yang dilatih di sini SAMA dengan Unity XR + Rigidbody:
+  grab dua tangan (joint), massa berbeda, lempar dengan momentum,
+  haptics, tabrakan antar objek + lantai, misi susun balok.
+
+  Cara main:
+  - VR (Meta Quest browser): Enter VR. Trigger = grab/lepas.
+    Grab balok berat butuh DUA tangan (trigger kiri + kanan).
+    Grip = teleport. Haptics: getar controller saat grab/tabrak.
+  - Desktop: drag = lihat · WASD = jalan · klik = tangan kanan ·
+    Shift+klik = tangan kiri · klik lantai = teleport · R = reset.
+    Balok berat (8 kg) TIDAK bisa diangkat satu tangan — klik dulu
+    dengan tangan kanan, lalu Shift+klik dengan tangan kiri.
+  Misi: susun 3 balok (ringan/sedang/berat) di atas platform hijau.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Physics Lab — WebXR VR Physics Interaction Demo</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0e14;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 10; color: #e8ecf4;
+    background: rgba(10, 14, 22, 0.72); border: 1px solid rgba(255,255,255,.14);
+    border-radius: 12px; padding: 12px 14px; max-width: 340px;
+    font-size: 13px; line-height: 1.5; backdrop-filter: blur(4px);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 15px; letter-spacing: .4px; }
+  #hud .score { font-size: 20px; font-weight: 700; color: #7dff9e; }
+  #hud kbd { background: #222a3a; border: 1px solid #3a465e; border-radius: 4px;
+    padding: 0 5px; font-size: 11px; }
+  #hapticDot {
+    display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+    background: #3a465e; margin-right: 5px; vertical-align: middle;
+    transition: background .1s;
+  }
+  #hapticDot.on { background: #7dff9e; box-shadow: 0 0 8px #7dff9e; }
+  #vrBtn {
+    position: fixed; bottom: 20px; right: 20px;
+    z-index: 10; padding: 12px 26px; font-size: 15px; font-weight: 700;
+    color: #0b0e14; background: #7dff9e; border: 0; border-radius: 999px;
+    cursor: pointer; box-shadow: 0 6px 24px rgba(125,255,158,.35);
+  }
+  #vrBtn:disabled { background: #5a6478; color: #cfd6e4; cursor: default;
+    box-shadow: none; }
+  #toast {
+    position: fixed; bottom: 76px; left: 50%; transform: translateX(-50%);
+    z-index: 10; color: #e8ecf4; background: rgba(10,14,22,.85);
+    border: 1px solid rgba(125,255,158,.5); border-radius: 999px;
+    padding: 8px 16px; font-size: 13px; opacity: 0; transition: opacity .3s;
+    pointer-events: none; max-width: 90vw; text-align: center;
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">
+  <h1>PHYSICS LAB — VR Physics Interaction</h1>
+  <div>Balok di platform: <span class="score" id="score">0</span> / 3 &nbsp;·&nbsp; <span id="mission">Misi: susun 3 balok di platform hijau</span></div>
+  <div id="heldLine" style="margin-top:4px; color:#aeb8cc">Tangan: kanan — · kiri —</div>
+  <div style="margin-top:4px; color:#aeb8cc"><span id="hapticDot"></span>Haptics: <span id="hapticLabel">siap</span></div>
+  <div style="margin-top:6px; color:#aeb8cc">
+    <b>VR:</b> Trigger = grab · balok berat butuh 2 tangan · Grip = teleport<br>
+    <b>Desktop:</b> drag = lihat · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> = jalan ·
+    klik = tangan kanan · <kbd>Shift</kbd>+klik = tangan kiri ·
+    klik lantai = teleport · <kbd>R</kbd> = reset
+  </div>
+</div>
+<button id="vrBtn" disabled>Checking VR support…</button>
+<div id="toast"></div>
+
+<script type="importmap">
+{ "imports": { "three": "./three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ============================================================
+// FASE 1-2 — REQUIREMENTS & PLANNING
+// Demo fisika VR: grab dua tangan (joint), massa berbeda, lempar
+// dengan momentum, haptics (gamepad + fallback visual), tabrakan,
+// misi susun balok. Engine fisika ditulis sendiri (tanpa library
+// luar) supaya deterministik, ringan, dan mudah dites otomatis:
+// body = mesh + shape + massa + velocity; integrasi fixed-step.
+// ============================================================
+
+// ---------- renderer / scene / camera rig (sama seperti Latihan 1) ----------
+// Mode lite (?lite=1): matikan shadow + pixelRatio 1 — untuk testing
+// otomatis di headless SwiftShader yang lambat. Bukan cheat: fisika
+// dan interaksi identik, hanya kualitas render yang diturunkan.
+const LITE = new URLSearchParams(location.search).has('lite');
+const app = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(LITE ? 1 : Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.shadowMap.enabled = !LITE;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0e14);
+scene.fog = new THREE.Fog(0x0b0e14, 12, 30);
+
+const rig = new THREE.Group();
+rig.position.set(0, 0, 3.2);
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 1.6, 0);
+// Kamera default sedikit menunduk (-0,25 rad) supaya objek di lantai
+// nyaman terlihat — kalau lurus ke depan, objek lantai jatuh di tepi
+// bawah layar dan susah diklik.
+camera.rotation.set(-0.25, 0, 0, 'YXZ');
+rig.add(camera);
+scene.add(rig);
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0xbfd4ff, 0x1a2028, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(4, 8, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+scene.add(sun);
+const platformGlow = new THREE.PointLight(0x39ff88, 1.2, 6);
+platformGlow.position.set(0, 1.0, -2.2);
+scene.add(platformGlow);
+
+// ---------- room ----------
+const FLOOR_SIZE = 12;
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(FLOOR_SIZE, FLOOR_SIZE),
+  new THREE.MeshStandardMaterial({ color: 0x1c2333, roughness: 0.9, metalness: 0.05 })
+);
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+floor.userData.isFloor = true;
+scene.add(floor);
+
+const grid = new THREE.GridHelper(FLOOR_SIZE, 12, 0x2e3d5c, 0x232c40);
+grid.position.y = 0.01;
+scene.add(grid);
+
+const wall = new THREE.Mesh(
+  new THREE.PlaneGeometry(FLOOR_SIZE, 4),
+  new THREE.MeshStandardMaterial({ color: 0x141a28, roughness: 1 })
+);
+wall.position.set(0, 2, -FLOOR_SIZE / 2);
+wall.receiveShadow = true;
+scene.add(wall);
+
+// ============================================================
+// FASE 3 — ARCHITECTURE
+// PhysicsWorld (step fixed 1/120 dtk): integrasi gravitasi,
+// lantai + dinding, tabrakan body-body (sphere-sphere,
+// sphere-box, box-box AABB), bounce + friction, sleep.
+// Body yang dipegang = kinematik (invMass 0 saat tabrakan).
+// GrabSystem: aturan massa (butuh 2 tangan di atas 3 kg),
+// joint dua tangan (posisi = midpoint tangan), throw velocity
+// dari tracking kecepatan tangan. HapticsSystem: gamepad
+// actuator kalau ada, fallback visual + log.
+// ============================================================
+const GRAVITY = 9.81;
+const PHYS_STEP = 1 / 120;
+const TWO_HAND_MASS = 3; // kg — di atas ini wajib dua tangan
+const MAX_THROW_SPEED = 8; // m/s, clamp lemparan
+const ROOM_HALF = 5.4;
+
+const bodies = [];   // semua body dinamis + statis (platform)
+const grabbables = []; // mesh body dinamis (raycast target)
+const physicsEvents = []; // log bounce/impact (dipakai tes + debug)
+const hapticLog = [];     // log haptic (dipakai tes + debug)
+
+function logPhysicsEvent(ev) {
+  physicsEvents.push({ ...ev, t: performance.now() });
+  if (physicsEvents.length > 60) physicsEvents.shift();
+}
+
+// ---------- target platform (static collider + zona misi) ----------
+const PLATFORM = { x: 0, z: -2.2, half: 0.6, topY: 0.3 };
+const platformMesh = new THREE.Mesh(
+  new THREE.BoxGeometry(PLATFORM.half * 2, 0.3, PLATFORM.half * 2),
+  new THREE.MeshStandardMaterial({ color: 0x1d5c38, roughness: 0.6, metalness: 0.1,
+    transparent: true, opacity: 0.92 })
+);
+platformMesh.position.set(PLATFORM.x, 0.15, PLATFORM.z);
+platformMesh.castShadow = true;
+platformMesh.receiveShadow = true;
+scene.add(platformMesh);
+const platformEdges = new THREE.LineSegments(
+  new THREE.EdgesGeometry(platformMesh.geometry),
+  new THREE.LineBasicMaterial({ color: 0x39ff88 })
+);
+platformEdges.position.copy(platformMesh.position);
+scene.add(platformEdges);
+// collider statis platform (dipakai engine fisika, bukan raycast)
+bodies.push({
+  name: 'Platform', isStatic: true, shape: 'box',
+  mesh: platformMesh, mass: Infinity, invMass: 0, restitution: 0.3,
+  vel: new THREE.Vector3(), heldBy: new Set(),
+  half: new THREE.Vector3(PLATFORM.half, 0.15, PLATFORM.half),
+});
+
+// ---------- body factory ----------
+function makeBody({ name, geometry, color, position, shape, mass, restitution }) {
+  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.45, metalness: mass >= 8 ? 0.55 : 0.1 });
+  const mesh = new THREE.Mesh(geometry, mat);
+  mesh.position.copy(position);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  mesh.userData = { grabbable: true, name, home: position.clone(), baseColor: color, mass };
+  scene.add(mesh);
+  const half = shape === 'box'
+    ? new THREE.Vector3(geometry.parameters.width / 2, geometry.parameters.height / 2, geometry.parameters.depth / 2)
+    : new THREE.Vector3(geometry.parameters.radius, geometry.parameters.radius, geometry.parameters.radius);
+  const body = {
+    name, mesh, shape, mass, invMass: 1 / mass, restitution,
+    vel: new THREE.Vector3(), heldBy: new Set(),
+    half, restY: half.y,
+    home: position.clone(), isStatic: false,
+    pendingHand: null, pendingUntil: 0, shakeUntil: 0,
+  };
+  bodies.push(body);
+  grabbables.push(mesh);
+  return body;
+}
+
+// Misi: 3 balok dengan massa berbeda — ringan (1 tangan), sedang
+// (1 tangan), berat (WAJIB 2 tangan).
+const blockLight = makeBody({ name: 'Block Light', geometry: new THREE.BoxGeometry(0.3, 0.3, 0.3),
+  color: 0x35d0ff, position: new THREE.Vector3(-1.2, 0.15, 0.8), shape: 'box', mass: 0.5, restitution: 0.25 });
+const blockMedium = makeBody({ name: 'Block Medium', geometry: new THREE.BoxGeometry(0.35, 0.35, 0.35),
+  color: 0xff9f1c, position: new THREE.Vector3(0.6, 0.175, 1.0), shape: 'box', mass: 2, restitution: 0.25 });
+const blockHeavy = makeBody({ name: 'Block Heavy', geometry: new THREE.BoxGeometry(0.4, 0.4, 0.4),
+  color: 0x8a93a6, position: new THREE.Vector3(1.6, 0.2, -0.2), shape: 'box', mass: 8, restitution: 0.2 });
+const ball = makeBody({ name: 'Ball', geometry: new THREE.SphereGeometry(0.18, 32, 24),
+  color: 0xff4757, position: new THREE.Vector3(-0.4, 0.18, 1.6), shape: 'sphere', mass: 1, restitution: 0.55 });
+const missionBlocks = [blockLight, blockMedium, blockHeavy];
+
+function bodyByName(name) {
+  return bodies.find((b) => b.name === name);
+}
+
+// ---------- in-world UI panel (3D buttons, pola sama seperti Latihan 1) ----------
+function makeLabelTexture(text, fg = '#0b0e14', bg = '#e8ecf4') {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 160;
+  const g = c.getContext('2d');
+  g.fillStyle = bg; g.fillRect(0, 0, 512, 160);
+  g.fillStyle = fg; g.font = 'bold 64px system-ui, sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(text, 256, 84);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const uiButtons = [];
+function makeUIButton(label, position, action) {
+  const btn = new THREE.Mesh(
+    new THREE.BoxGeometry(0.9, 0.28, 0.06),
+    new THREE.MeshStandardMaterial({ map: makeLabelTexture(label) })
+  );
+  btn.position.copy(position);
+  btn.userData = { uiButton: true, label, action };
+  scene.add(btn);
+  uiButtons.push(btn);
+  return btn;
+}
+const panel = new THREE.Group();
+panel.position.set(0, 1.5, -3.4);
+scene.add(panel);
+const panelBack = new THREE.Mesh(
+  new THREE.BoxGeometry(3.2, 1.0, 0.05),
+  new THREE.MeshStandardMaterial({ color: 0x121826, roughness: 0.8 })
+);
+panel.add(panelBack);
+function panelButton(label, x, action) {
+  const b = makeUIButton(label, new THREE.Vector3(x, 0, 0.05), action);
+  panel.add(b);
+  return b;
+}
+panelButton('RESET', -1.0, resetScene);
+panelButton('+ BALL', 0.0, spawnBall);
+panelButton('HINT', 1.0, showHint);
+
+// Score board in-world
+const scoreCanvas = document.createElement('canvas');
+scoreCanvas.width = 512; scoreCanvas.height = 128;
+const scoreCtx = scoreCanvas.getContext('2d');
+const scoreTex = new THREE.CanvasTexture(scoreCanvas);
+scoreTex.colorSpace = THREE.SRGBColorSpace;
+function drawScoreBoard() {
+  scoreCtx.fillStyle = '#121826'; scoreCtx.fillRect(0, 0, 512, 128);
+  scoreCtx.fillStyle = '#7dff9e'; scoreCtx.font = 'bold 56px system-ui, sans-serif';
+  scoreCtx.textAlign = 'center'; scoreCtx.textBaseline = 'middle';
+  scoreCtx.fillText(`BLOK  ${score} / 3`, 256, 66);
+  scoreTex.needsUpdate = true;
+}
+const scoreBoard = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.6, 0.4),
+  new THREE.MeshBasicMaterial({ map: scoreTex })
+);
+scoreBoard.position.set(0, 2.5, -3.4);
+scene.add(scoreBoard);
+
+// ---------- game state ----------
+let score = 0;
+let missionComplete = false;
+const toastEl = document.getElementById('toast');
+let toastTimer = null;
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.style.opacity = '1';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.style.opacity = '0'; }, 2600);
+}
+function updateScore() {
+  document.getElementById('score').textContent = score;
+  document.getElementById('mission').textContent = missionComplete
+    ? 'MISI SELESAI! Semua balok di platform.'
+    : 'Misi: susun 3 balok di platform hijau';
+  drawScoreBoard();
+}
+function checkMission() {
+  // Balok dihitung kalau: di atas platform (XZ dalam batas), y di
+  // rentang tumpukan, diam (speed rendah), tidak sedang dipegang.
+  let count = 0;
+  for (const b of missionBlocks) {
+    const p = b.mesh.position;
+    const inXZ = Math.abs(p.x - PLATFORM.x) < PLATFORM.half - 0.02
+      && Math.abs(p.z - PLATFORM.z) < PLATFORM.half - 0.02;
+    const onTop = p.y > PLATFORM.topY + b.half.y - 0.06
+      && p.y < PLATFORM.topY + b.half.y + 0.8;
+    const atRest = b.vel.length() < 0.25 && b.heldBy.size === 0;
+    if (inXZ && onTop && atRest) count++;
+  }
+  if (count !== score) { score = count; updateScore(); }
+  if (count === 3 && !missionComplete) {
+    missionComplete = true;
+    updateScore();
+    platformEdges.material.color.set(0xffd166);
+    platformGlow.color.set(0xffd166);
+    toast('MISI SELESAI! Semua balok tersusun di platform.');
+  }
+}
+let extraBalls = 0;
+function spawnBall() {
+  if (extraBalls >= 3) { toast('Maksimal 3 bola tambahan.'); return; }
+  extraBalls++;
+  makeBody({ name: 'Ball ' + extraBalls, geometry: new THREE.SphereGeometry(0.18, 32, 24),
+    color: 0xb678ff, position: new THREE.Vector3(-1.4 + extraBalls * 0.5, 0.18, -0.6),
+    shape: 'sphere', mass: 1, restitution: 0.55 });
+  toast('Bola ungu muncul! (bisa di-grab & dilempar)');
+}
+function showHint() {
+  toast('Balok biru 0,5 kg & oranye 2 kg: 1 tangan. Balok abu 8 kg: 2 tangan! Lempar bola ke balok untuk mendorongnya.');
+}
+function resetScene() {
+  for (const b of bodies) {
+    if (b.isStatic) continue;
+    if (b.name.startsWith('Ball ') && b.name !== 'Ball') {
+      scene.remove(b.mesh);
+      bodies.splice(bodies.indexOf(b), 1);
+      grabbables.splice(grabbables.indexOf(b.mesh), 1);
+      continue;
+    }
+    if (b.mesh.parent !== scene) scene.attach(b.mesh);
+    b.mesh.position.copy(b.home);
+    b.mesh.rotation.set(0, 0, 0);
+    b.vel.set(0, 0, 0);
+    b.heldBy.clear();
+    b.pendingHand = null;
+    b.mesh.material.emissive.setHex(0x000000);
+  }
+  held.clear();
+  extraBalls = 0;
+  score = 0;
+  missionComplete = false;
+  platformEdges.material.color.set(0x39ff88);
+  platformGlow.color.set(0x39ff88);
+  rig.position.set(0, 0, 3.2);
+  rig.rotation.y = 0;
+  yaw = 0; pitch = -0.25;
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  updateScore();
+  updateHeldLine();
+  toast('Scene direset.');
+}
+drawScoreBoard();
+
+// ============================================================
+// FASE 4 — IMPLEMENTATION: PHYSICS ENGINE
+// Fixed-step integrator + collision. Body yang dipegang
+// (kinematik) diperlakukan sebagai invMass 0 saat tabrakan.
+// ============================================================
+const _v1 = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+
+function effectiveInvMass(b) {
+  return (b.isStatic || b.heldBy.size > 0) ? 0 : b.invMass;
+}
+
+function physicsStep(dt) {
+  // 1) integrasi gravitasi (body bebas saja)
+  for (const b of bodies) {
+    if (b.isStatic || b.heldBy.size > 0) continue;
+    b.vel.y -= GRAVITY * dt;
+    b.vel.multiplyScalar(Math.max(0, 1 - 0.01 * dt)); // drag udara ringan
+    b.mesh.position.addScaledVector(b.vel, dt);
+  }
+  // 2) lantai + dinding
+  for (const b of bodies) {
+    if (b.isStatic || b.heldBy.size > 0) continue;
+    const p = b.mesh.position;
+    if (p.y < b.restY) {
+      p.y = b.restY;
+      const impact = -b.vel.y;
+      if (impact > 1.0) {
+        logPhysicsEvent({ type: 'bounce', body: b.name, speed: +impact.toFixed(2) });
+        pulseHapticForBody(b, Math.min(0.9, impact / 8)); // haptics saat benturan keras
+      }
+      if (impact > 0.3) b.vel.y = impact * b.restitution;
+      else b.vel.y = 0;
+      // friction lantai
+      const f = Math.max(0, 1 - 3 * dt);
+      b.vel.x *= f; b.vel.z *= f;
+    }
+    const limX = ROOM_HALF - b.half.x, limZ = ROOM_HALF - b.half.z;
+    if (p.x > limX) { p.x = limX; b.vel.x = -Math.abs(b.vel.x) * 0.3; }
+    if (p.x < -limX) { p.x = -limX; b.vel.x = Math.abs(b.vel.x) * 0.3; }
+    if (p.z > limZ) { p.z = limZ; b.vel.z = -Math.abs(b.vel.z) * 0.3; }
+    if (p.z < -limZ) { p.z = -limZ; b.vel.z = Math.abs(b.vel.z) * 0.3; }
+  }
+  // 3) tabrakan body-body
+  for (let i = 0; i < bodies.length; i++) {
+    for (let j = i + 1; j < bodies.length; j++) {
+      collidePair(bodies[i], bodies[j]);
+    }
+  }
+  // 4) sleep — hentikan jitter saat diam di permukaan
+  for (const b of bodies) {
+    if (b.isStatic || b.heldBy.size > 0) continue;
+    const onSurface = b.mesh.position.y <= b.restY + 0.002
+      || isOnPlatform(b);
+    if (onSurface && b.vel.length() < 0.08) b.vel.set(0, 0, 0);
+  }
+}
+
+function isOnPlatform(b) {
+  const p = b.mesh.position;
+  return Math.abs(p.x - PLATFORM.x) < PLATFORM.half
+    && Math.abs(p.z - PLATFORM.z) < PLATFORM.half
+    && Math.abs(p.y - (PLATFORM.topY + b.half.y)) < 0.01;
+}
+
+function applyImpulse(a, b, normal, restitution) {
+  const invA = effectiveInvMass(a), invB = effectiveInvMass(b);
+  const invSum = invA + invB;
+  if (invSum === 0) return;
+  _v1.copy(b.vel).sub(a.vel);
+  const vn = _v1.dot(normal);
+  if (vn >= 0) return; // sudah menjauh
+  const j = -(1 + restitution) * vn / invSum;
+  a.vel.addScaledVector(normal, -j * invA);
+  b.vel.addScaledVector(normal, j * invB);
+  if (-vn > 1.5) {
+    logPhysicsEvent({ type: 'impact', a: a.name, b: b.name, speed: +(-vn).toFixed(2) });
+  }
+}
+
+function collidePair(a, b) {
+  const invA = effectiveInvMass(a), invB = effectiveInvMass(b);
+  if (invA === 0 && invB === 0) return;
+  const pa = a.mesh.position, pb = b.mesh.position;
+  if (a.shape === 'sphere' && b.shape === 'sphere') {
+    _v1.copy(pb).sub(pa);
+    const dist = _v1.length();
+    const minDist = a.half.x + b.half.x;
+    if (dist >= minDist || dist === 0) return;
+    const n = _v1.divideScalar(dist);
+    const overlap = minDist - dist;
+    pa.addScaledVector(n, -overlap * (invA / (invA + invB)));
+    pb.addScaledVector(n, overlap * (invB / (invA + invB)));
+    applyImpulse(a, b, n, Math.min(a.restitution, b.restitution));
+    return;
+  }
+  if (a.shape === 'sphere' || b.shape === 'sphere') {
+    const sph = a.shape === 'sphere' ? a : b;
+    const box = a.shape === 'sphere' ? b : a;
+    const sign = sph === a ? 1 : -1;
+    const bp = box.mesh.position, sp = sph.mesh.position;
+    _v1.set(
+      THREE.MathUtils.clamp(sp.x, bp.x - box.half.x, bp.x + box.half.x),
+      THREE.MathUtils.clamp(sp.y, bp.y - box.half.y, bp.y + box.half.y),
+      THREE.MathUtils.clamp(sp.z, bp.z - box.half.z, bp.z + box.half.z)
+    );
+    _v2.copy(sp).sub(_v1);
+    const dist = _v2.length();
+    if (dist >= sph.half.x) return;
+    const n = dist > 1e-6 ? _v2.divideScalar(dist) : new THREE.Vector3(0, 1, 0);
+    if (sign < 0) n.negate();
+    const overlap = sph.half.x - dist;
+    const invS = effectiveInvMass(sph), invB2 = effectiveInvMass(box);
+    sp.addScaledVector(n, overlap * (invS / (invS + invB2)) * sign);
+    bp.addScaledVector(n, -overlap * (invB2 / (invS + invB2)) * sign);
+    applyImpulse(a, b, n.clone().multiplyScalar(sign), Math.min(a.restitution, b.restitution));
+    return;
+  }
+  // box-box: AABB, dorong keluar lewat sumbu penetrasi terkecil
+  const ox = (a.half.x + b.half.x) - Math.abs(pb.x - pa.x);
+  const oy = (a.half.y + b.half.y) - Math.abs(pb.y - pa.y);
+  const oz = (a.half.z + b.half.z) - Math.abs(pb.z - pa.z);
+  if (ox <= 0 || oy <= 0 || oz <= 0) return;
+  let n;
+  if (ox <= oy && ox <= oz) { n = new THREE.Vector3(Math.sign(pb.x - pa.x) || 1, 0, 0); }
+  else if (oy <= oz) { n = new THREE.Vector3(0, Math.sign(pb.y - pa.y) || 1, 0); }
+  else { n = new THREE.Vector3(0, 0, Math.sign(pb.z - pa.z) || 1); }
+  const overlap = Math.min(ox, oy, oz);
+  const invSum = invA + invB;
+  pa.addScaledVector(n, -overlap * (invA / invSum));
+  pb.addScaledVector(n, overlap * (invB / invSum));
+  applyImpulse(a, b, n, Math.min(a.restitution, b.restitution));
+}
+
+// ============================================================
+// HANDS + GRAB SYSTEM (joint dua tangan, aturan massa, throw)
+// ============================================================
+const raycaster = new THREE.Raycaster();
+const tempMatrix = new THREE.Matrix4();
+const held = new Map(); // hand -> body (debug: __demo.held)
+
+function makeHand(name, anchor) {
+  return { name, anchor, gamepad: null, vel: new THREE.Vector3(),
+    prevPos: new THREE.Vector3(), hasPrev: false };
+}
+const desktopHandR = new THREE.Object3D();
+desktopHandR.position.set(0.28, -0.18, -0.55);
+camera.add(desktopHandR);
+const desktopHandL = new THREE.Object3D();
+desktopHandL.position.set(-0.28, -0.18, -0.55);
+camera.add(desktopHandL);
+const handR = makeHand('Kanan', desktopHandR);
+const handL = makeHand('Kiri', desktopHandL);
+const vrHands = new Map(); // controller -> hand
+
+function sampleHandVelocity(hand) {
+  hand.anchor.getWorldPosition(_v3);
+  if (!hand.hasPrev) { hand.prevPos.copy(_v3); hand.hasPrev = true; return; }
+  // kecepatan tangan = delta posisi per frame, dihaluskan (lerp 0.5 —
+  // konvergen cepat supaya lemparan terasa responsif, bukan melambat)
+  _v1.copy(_v3).sub(hand.prevPos).divideScalar(Math.max(1 / 240, frameDt || 1 / 60));
+  hand.vel.lerp(_v1, 0.5);
+  hand.prevPos.copy(_v3);
+}
+
+function updateHeldLine() {
+  const names = { Kanan: '—', Kiri: '—' };
+  for (const [hand, body] of held) names[hand.name] = body.name;
+  document.getElementById('heldLine').textContent =
+    `Tangan: kanan ${names.Kanan} · kiri ${names.Kiri}`;
+}
+
+// --- haptics: gamepad actuator kalau ada, fallback visual + log ---
+const hapticDot = document.getElementById('hapticDot');
+const hapticLabel = document.getElementById('hapticLabel');
+function pulseHaptic(hand, intensity = 0.5, duration = 40, type = 'grab') {
+  const entry = { hand: hand ? hand.name : 'system', type,
+    intensity: +intensity.toFixed(2), duration, via: 'visual', t: Math.round(performance.now()) };
+  const gp = hand && hand.gamepad;
+  if (gp && gp.hapticActuators && gp.hapticActuators.length) {
+    try {
+      gp.hapticActuators[0].pulse(intensity, duration);
+      entry.via = 'gamepad';
+    } catch (e) { /* fallback visual tetap jalan */ }
+  }
+  hapticLog.push(entry);
+  if (hapticLog.length > 60) hapticLog.shift();
+  hapticDot.classList.add('on');
+  hapticLabel.textContent = entry.via === 'gamepad'
+    ? `getar ${type} (${entry.intensity})` : `visual ${type} — tanpa headset`;
+  setTimeout(() => { hapticDot.classList.remove('on'); hapticLabel.textContent = 'siap'; }, 220);
+}
+function pulseHapticForBody(body, intensity) {
+  // benturan: getarkan tangan yang sedang memegang body itu (kalau ada)
+  for (const hand of body.heldBy) pulseHaptic(hand, intensity, 50, 'impact');
+}
+
+function raycastFrom(origin, direction) {
+  raycaster.set(origin, direction);
+  const hits = raycaster.intersectObjects([...grabbables, ...uiButtons, floor], false);
+  return hits[0] || null;
+}
+
+function attachToHand(hand, body) {
+  hand.anchor.attach(body.mesh);
+  body.mesh.position.set(0, 0, -0.35);
+  body.mesh.rotation.set(0, 0, 0);
+  body.vel.set(0, 0, 0);
+}
+
+function grabBody(hand, body) {
+  body.heldBy.add(hand);
+  held.set(hand, body);
+  body.pendingHand = null;
+  body.mesh.material.emissive.setHex(0x1d4d2b);
+  if (body.heldBy.size === 1) {
+    attachToHand(hand, body);
+  } else {
+    // joint dua tangan: objek lepas ke scene, ikut midpoint tangan
+    scene.attach(body.mesh);
+  }
+  pulseHaptic(hand, 0.6, 40, 'grab');
+  updateHeldLine();
+}
+
+function tryGrab(hand, body) {
+  if (body.heldBy.has(hand)) return false;
+  if (body.heldBy.size === 1) {
+    // tangan kedua ikut memegang objek yang sama -> joint
+    grabBody(hand, body);
+    toast(`${body.name} dipegang dua tangan.`);
+    return true;
+  }
+  if (body.mass > TWO_HAND_MASS) {
+    const now = performance.now();
+    if (body.pendingHand && body.pendingHand !== hand && now < body.pendingUntil) {
+      // tangan kedua datang dalam jendela pending -> joint grab
+      grabBody(body.pendingHand, body);
+      grabBody(hand, body);
+      toast(`${body.name} (${body.mass} kg) diangkat dua tangan!`);
+      return true;
+    }
+    // satu tangan saja: TOLAK, minta tangan kedua (pending 1,5 dtk)
+    body.pendingHand = hand;
+    body.pendingUntil = now + 1500;
+    body.shakeUntil = now + 350;
+    body.mesh.material.emissive.setHex(0x7a4a00);
+    pulseHaptic(hand, 0.25, 60, 'reject-too-heavy');
+    toast(`Terlalu berat! ${body.name} (${body.mass} kg) butuh DUA tangan — grab dengan tangan lain.`);
+    return false;
+  }
+  grabBody(hand, body);
+  return true;
+}
+
+function releaseBody(hand) {
+  const body = held.get(hand);
+  if (!body) return;
+  const wasJoint = body.heldBy.size === 2;
+  body.heldBy.delete(hand);
+  held.delete(hand);
+  if (body.heldBy.size === 1) {
+    // masih dipegang tangan lain -> kembali attach ke tangan itu
+    const other = [...body.heldBy][0];
+    attachToHand(other, body);
+  } else {
+    scene.attach(body.mesh);
+    // THROW: kecepatan lepas = kecepatan tangan (rata-rata kalau joint)
+    let v;
+    if (wasJoint) {
+      const other = [...held.keys()].find((h) => h !== hand);
+      v = other ? hand.vel.clone().add(other.vel).multiplyScalar(0.5) : hand.vel.clone();
+    } else {
+      v = hand.vel.clone();
+    }
+    if (v.length() > MAX_THROW_SPEED) v.setLength(MAX_THROW_SPEED);
+    body.vel.copy(v);
+    if (v.length() > 0.5) {
+      logPhysicsEvent({ type: 'throw', body: body.name, speed: +v.length().toFixed(2) });
+      pulseHaptic(hand, Math.min(0.8, v.length() / 8), 50, 'throw');
+    }
+    body.mesh.material.emissive.setHex(0x000000);
+  }
+  updateHeldLine();
+  checkMission();
+}
+
+function tryGrabFromRay(hand, origin, direction) {
+  const hit = raycastFrom(origin, direction);
+  if (!hit) return false;
+  const obj = hit.object;
+  if (obj.userData.uiButton) { obj.userData.action(); return true; }
+  if (obj.userData.grabbable) {
+    const body = bodyByName(obj.userData.name);
+    if (body) return tryGrab(hand, body);
+  }
+  return false;
+}
+
+function teleportTo(origin, direction) {
+  raycaster.set(origin, direction);
+  const hit = raycaster.intersectObject(floor, false);
+  if (!hit) return false;
+  rig.position.x = hit.point.x;
+  rig.position.z = hit.point.z;
+  toast('Teleport!');
+  return true;
+}
+
+// --- VR controllers ---
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('connected', (e) => {
+    const hand = makeHand(e.data.handedness === 'left' ? 'Kiri' : 'Kanan', c);
+    hand.gamepad = e.data.gamepad || null;
+    vrHands.set(c, hand);
+  });
+  c.addEventListener('disconnected', () => { vrHands.delete(c); });
+  c.addEventListener('selectstart', () => {
+    const hand = vrHands.get(c) || makeHand('VR', c);
+    tempMatrix.identity().extractRotation(c.matrixWorld);
+    const dir = new THREE.Vector3(0, 0, -1).applyMatrix4(tempMatrix);
+    const origin = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld);
+    tryGrabFromRay(hand, origin, dir);
+  });
+  c.addEventListener('selectend', () => {
+    const hand = vrHands.get(c);
+    if (hand) releaseBody(hand);
+  });
+  c.addEventListener('squeezestart', () => {
+    tempMatrix.identity().extractRotation(c.matrixWorld);
+    const dir = new THREE.Vector3(0, 0, -1).applyMatrix4(tempMatrix);
+    const origin = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld);
+    teleportTo(origin, dir);
+  });
+  const laser = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -4)]),
+    new THREE.LineBasicMaterial({ color: 0x7dff9e, transparent: true, opacity: 0.6 })
+  );
+  c.add(laser);
+  const grip = new THREE.Mesh(
+    new THREE.BoxGeometry(0.06, 0.06, 0.14),
+    new THREE.MeshStandardMaterial({ color: 0xdfe6f2 })
+  );
+  c.add(grip);
+  rig.add(c);
+}
+
+// --- Desktop fallback controls (pola sama seperti Latihan 1) ---
+const keys = {};
+let yaw = 0, pitch = -0.25, dragging = false, lastX = 0, lastY = 0, downShift = false;
+
+window.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') resetScene();
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+renderer.domElement.addEventListener('mousedown', (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY; downShift = e.shiftKey;
+});
+window.addEventListener('mouseup', (e) => {
+  if (!dragging) return;
+  dragging = false;
+  if (Math.abs(e.clientX - lastX) < 6 && Math.abs(e.clientY - lastY) < 6) {
+    handleDesktopClick(e.clientX, e.clientY, downShift);
+  }
+});
+window.addEventListener('mousemove', (e) => {
+  if (!dragging || renderer.xr.isPresenting) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  yaw -= dx * 0.003;
+  pitch = THREE.MathUtils.clamp(pitch - dy * 0.003, -1.4, 1.4);
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+});
+function handleDesktopClick(x, y, shiftKey) {
+  const hand = shiftKey ? handL : handR;
+  const ndc = new THREE.Vector2(
+    (x / window.innerWidth) * 2 - 1,
+    -(y / window.innerHeight) * 2 + 1
+  );
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObjects([...grabbables, ...uiButtons, floor], false);
+  if (!hits.length) return;
+  const obj = hits[0].object;
+  if (obj.userData.uiButton) { obj.userData.action(); return; }
+  if (obj.userData.grabbable) {
+    const body = bodyByName(obj.userData.name);
+    if (!body) return;
+    if (held.get(hand) === body) { releaseBody(hand); return; }
+    tryGrab(hand, body);
+    return;
+  }
+  if (obj.userData.isFloor) {
+    rig.position.x = hits[0].point.x;
+    rig.position.z = hits[0].point.z;
+  }
+}
+
+// ---------- VR button (pola sama seperti Latihan 1) ----------
+const vrBtn = document.getElementById('vrBtn');
+async function setupVRButton() {
+  if (!('xr' in navigator)) {
+    vrBtn.textContent = 'WebXR tidak didukung browser ini — mode desktop aktif';
+    vrBtn.disabled = true;
+    return;
+  }
+  try {
+    const supported = await navigator.xr.isSessionSupported('immersive-vr');
+    if (!supported) {
+      vrBtn.textContent = 'Tidak ada headset VR terdeteksi — mode desktop aktif';
+      vrBtn.disabled = true;
+      return;
+    }
+    vrBtn.disabled = false;
+    vrBtn.textContent = 'Enter VR';
+    vrBtn.addEventListener('click', async () => {
+      try {
+        const session = await navigator.xr.requestSession('immersive-vr', {
+          optionalFeatures: ['local-floor', 'bounded-floor'],
+        });
+        await renderer.xr.setSession(session);
+        vrBtn.style.display = 'none';
+        session.addEventListener('end', () => { vrBtn.style.display = ''; });
+      } catch (err) {
+        toast('Gagal masuk VR: ' + err.message);
+      }
+    });
+  } catch {
+    vrBtn.textContent = 'WebXR tidak tersedia — mode desktop aktif';
+    vrBtn.disabled = true;
+  }
+}
+setupVRButton();
+
+// ---------- debug/test handle (read-only state + helper game) ----------
+const _projV = new THREE.Vector3();
+window.__demo = {
+  scene, camera, rig, grabbables, uiButtons, held, hapticLog, physicsEvents,
+  bodies, missionBlocks, platform: PLATFORM,
+  hands: { right: handR, left: handL },
+  get score() { return score; },
+  get missionComplete() { return missionComplete; },
+  checkMission, resetScene, teleportTo,
+  bodyState(name) {
+    const b = bodyByName(name);
+    if (!b) return null;
+    return {
+      name: b.name, mass: b.mass, shape: b.shape,
+      pos: { x: +b.mesh.position.x.toFixed(3), y: +b.mesh.position.y.toFixed(3), z: +b.mesh.position.z.toFixed(3) },
+      vel: { x: +b.vel.x.toFixed(3), y: +b.vel.y.toFixed(3), z: +b.vel.z.toFixed(3) },
+      speed: +b.vel.length().toFixed(3),
+      heldCount: b.heldBy.size,
+      heldBy: [...b.heldBy].map((h) => h.name),
+      pending: b.pendingHand ? b.pendingHand.name : null,
+      home: { x: b.home.x, y: b.home.y, z: b.home.z },
+    };
+  },
+  placeObject(name, x, y, z) {
+    const b = bodyByName(name);
+    if (!b || b.heldBy.size) return false;
+    if (b.mesh.parent !== scene) scene.attach(b.mesh);
+    b.mesh.position.set(x, y, z);
+    b.vel.set(0, 0, 0);
+    return true;
+  },
+  setVelocity(name, x, y, z) {
+    const b = bodyByName(name);
+    if (!b || b.heldBy.size) return false;
+    b.vel.set(x, y, z);
+    return true;
+  },
+  projectToScreen(mesh) {
+    mesh.getWorldPosition(_projV);
+    _projV.project(camera);
+    const x = Math.round((_projV.x * 0.5 + 0.5) * window.innerWidth);
+    const y = Math.round((-_projV.y * 0.5 + 0.5) * window.innerHeight);
+    return {
+      x, y,
+      visible: _projV.z < 1 && x >= 0 && x <= window.innerWidth
+        && y >= 0 && y <= window.innerHeight,
+    };
+  },
+};
+
+// ---------- main loop ----------
+const clock = new THREE.Clock();
+const moveSpeed = 2.2;
+let frameDt = 1 / 60;
+let physAcc = 0;
+const _fwd = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _move = new THREE.Vector3();
+const _mid = new THREE.Vector3();
+
+function animate() {
+  // Clamp dt 0,25 dtk + substep maks 48: di headset (72 fps) tidak
+  // pernah terpicu; di render lambat (headless SwiftShader) fisika
+  // tetap mengejar real-time alih-alih jalan 1/6 kecepatan.
+  const dt = Math.min(clock.getDelta(), 0.25);
+  frameDt = dt;
+  const t = clock.elapsedTime;
+
+  // animasi ringan: platform berdenyut
+  platformEdges.material.opacity = 0.7 + Math.sin(t * 2.4) * 0.3;
+  platformGlow.intensity = 1.0 + Math.sin(t * 2.4) * 0.35;
+
+  // gerak WASD (desktop, hanya saat tidak di VR)
+  if (!renderer.xr.isPresenting) {
+    camera.getWorldDirection(_fwd); _fwd.y = 0; _fwd.normalize();
+    _right.crossVectors(_fwd, new THREE.Vector3(0, 1, 0)).negate();
+    _move.set(0, 0, 0);
+    if (keys['KeyW'] || keys['ArrowUp']) _move.add(_fwd);
+    if (keys['KeyS'] || keys['ArrowDown']) _move.sub(_fwd);
+    if (keys['KeyD'] || keys['ArrowRight']) _move.add(_right);
+    if (keys['KeyA'] || keys['ArrowLeft']) _move.sub(_right);
+    if (_move.lengthSq() > 0) {
+      _move.normalize().multiplyScalar(moveSpeed * dt);
+      rig.position.add(_move);
+      rig.position.x = THREE.MathUtils.clamp(rig.position.x, -ROOM_HALF, ROOM_HALF);
+      rig.position.z = THREE.MathUtils.clamp(rig.position.z, -ROOM_HALF, ROOM_HALF);
+    }
+  }
+
+  // tracking kecepatan tangan (untuk throw momentum)
+  sampleHandVelocity(handR);
+  sampleHandVelocity(handL);
+  for (const hand of vrHands.values()) sampleHandVelocity(hand);
+
+  // update body yang dipegang (kinematik, ikut tangan)
+  for (const [hand, body] of held) {
+    if (body.heldBy.size === 2) {
+      // joint: posisi = midpoint kedua tangan, yaw ikut garis tangan.
+      // Dorong 0,3 m ke depan arah pandang supaya objek tidak terlalu
+      // dekat dengan kamera (di desktop, blok 0,4 m di jarak 0,55 m
+      // menutupi hampir seluruh layar — bug visual run pertama).
+      const hands = [...body.heldBy];
+      hands[0].anchor.getWorldPosition(_v1);
+      hands[1].anchor.getWorldPosition(_v2);
+      _mid.copy(_v1).add(_v2).multiplyScalar(0.5);
+      camera.getWorldDirection(_v3);
+      _mid.addScaledVector(_v3, 0.3);
+      if (body.mesh.parent !== scene) scene.attach(body.mesh);
+      body.mesh.position.copy(_mid);
+      body.mesh.rotation.y = Math.atan2(_v2.x - _v1.x, _v2.z - _v1.z);
+    } else {
+      if (body.mesh.parent !== hand.anchor) hand.anchor.attach(body.mesh);
+      body.mesh.position.set(0, 0, -0.35);
+      body.mesh.rotation.set(0, 0, 0);
+    }
+    // animasi shake saat penolakan (objek terlalu berat)
+    if (body.shakeUntil > performance.now()) {
+      body.mesh.rotation.z = Math.sin(performance.now() / 25) * 0.06;
+    }
+  }
+  // pending grab kedaluwarsa -> bersihkan highlight
+  for (const b of bodies) {
+    if (b.pendingHand && performance.now() > b.pendingUntil && b.heldBy.size === 0) {
+      b.pendingHand = null;
+      b.mesh.material.emissive.setHex(0x000000);
+    }
+    if (b.shakeUntil && performance.now() > b.shakeUntil && b.heldBy.size === 0 && !b.pendingHand) {
+      b.mesh.rotation.z = 0;
+    }
+  }
+
+  // fisika fixed-step
+  physAcc += dt;
+  let steps = 0;
+  while (physAcc >= PHYS_STEP && steps < 48) {
+    physicsStep(PHYS_STEP);
+    physAcc -= PHYS_STEP;
+    steps++;
+  }
+  if (steps === 48) physAcc = 0; // jangan spiral of death
+
+  checkMission();
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(animate);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+</script>
+</body>
+</html>
