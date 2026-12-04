@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<!--
+  QUEST ROOM — WebXR VR interaction demo (Three.js r160)
+  ------------------------------------------------------
+  Latihan Unity/VR dev — versi WebXR (alternatif terdekat Unity + XR
+  Interaction Toolkit di VM ini, karena instalasi Unity penuh tidak
+  feasible di sini: butuh akun Unity ID untuk aktivasi lisensi,
+  tidak ada GPU, RAM ketat, dan tidak ada headset untuk testing).
+  Konsep yang dilatih di sini SAMA dengan yang dipakai di Unity XR:
+  grab object, teleport locomotion, ray-based UI.
+
+  Cara main:
+  - Di headset (Meta Quest browser / browser WebXR): tekan "Enter VR".
+    Trigger = grab/lepas objek. Squeeze (grip) sambil arahkan ke
+    lantai = teleport ke titik itu. Arahkan ray ke tombol panel = klik.
+  - Di desktop (tanpa headset): drag mouse = lihat sekeliling,
+    WASD = jalan, klik objek = grab/lepas, klik lantai = teleport,
+    klik tombol panel = aksi. R = reset.
+  Misi: letakkan KUBUS MERAH di dalam ring target (lantai, cahaya hijau).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Quest Room — WebXR VR Interaction Demo</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0e14;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 10; color: #e8ecf4;
+    background: rgba(10, 14, 22, 0.72); border: 1px solid rgba(255,255,255,.14);
+    border-radius: 12px; padding: 12px 14px; max-width: 320px;
+    font-size: 13px; line-height: 1.5; backdrop-filter: blur(4px);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 15px; letter-spacing: .4px; }
+  #hud .score { font-size: 20px; font-weight: 700; color: #7dff9e; }
+  #hud kbd { background: #222a3a; border: 1px solid #3a465e; border-radius: 4px;
+    padding: 0 5px; font-size: 11px; }
+  #vrBtn {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    z-index: 10; padding: 12px 26px; font-size: 15px; font-weight: 700;
+    color: #0b0e14; background: #7dff9e; border: 0; border-radius: 999px;
+    cursor: pointer; box-shadow: 0 6px 24px rgba(125,255,158,.35);
+  }
+  #vrBtn:disabled { background: #5a6478; color: #cfd6e4; cursor: default;
+    box-shadow: none; }
+  #toast {
+    position: fixed; bottom: 76px; left: 50%; transform: translateX(-50%);
+    z-index: 10; color: #e8ecf4; background: rgba(10,14,22,.85);
+    border: 1px solid rgba(125,255,158,.5); border-radius: 999px;
+    padding: 8px 16px; font-size: 13px; opacity: 0; transition: opacity .3s;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">
+  <h1>QUEST ROOM — VR Interaction Demo</h1>
+  <div>Score: <span class="score" id="score">0</span> / 3 &nbsp;·&nbsp; Misi: taruh <b style="color:#ff6b6b">kubus merah</b> di ring hijau</div>
+  <div style="margin-top:6px; color:#aeb8cc">
+    <b>VR:</b> Trigger = grab · Grip = teleport (arah ke lantai)<br>
+    <b>Desktop:</b> drag = lihat · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> = jalan ·
+    klik objek = grab · klik lantai = teleport · <kbd>R</kbd> = reset
+  </div>
+</div>
+<button id="vrBtn" disabled>Checking VR support…</button>
+<div id="toast"></div>
+
+<script type="importmap">
+{ "imports": { "three": "./three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- renderer / scene / camera rig ----------
+const app = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0e14);
+scene.fog = new THREE.Fog(0x0b0e14, 12, 30);
+
+// Player rig: memindahkan rig (bukan kamera langsung) = cara teleport
+// yang benar di XR, sama seperti XR Origin di Unity.
+const rig = new THREE.Group();
+rig.position.set(0, 0, 3.2);
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 1.6, 0); // eye height ~1.6m
+rig.add(camera);
+scene.add(rig);
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0xbfd4ff, 0x1a2028, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(4, 8, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+scene.add(sun);
+const targetGlow = new THREE.PointLight(0x39ff88, 1.2, 6);
+targetGlow.position.set(0, 0.6, -2.2);
+scene.add(targetGlow);
+
+// ---------- room ----------
+const FLOOR_SIZE = 12;
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(FLOOR_SIZE, FLOOR_SIZE),
+  new THREE.MeshStandardMaterial({ color: 0x1c2333, roughness: 0.9, metalness: 0.05 })
+);
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+floor.userData.isFloor = true;
+scene.add(floor);
+
+const grid = new THREE.GridHelper(FLOOR_SIZE, 12, 0x2e3d5c, 0x232c40);
+grid.position.y = 0.01;
+scene.add(grid);
+
+// Back wall (visual anchor, biar ruangan terasa)
+const wall = new THREE.Mesh(
+  new THREE.PlaneGeometry(FLOOR_SIZE, 4),
+  new THREE.MeshStandardMaterial({ color: 0x141a28, roughness: 1 })
+);
+wall.position.set(0, 2, -FLOOR_SIZE / 2);
+wall.receiveShadow = true;
+scene.add(wall);
+
+// ---------- target ring (drop zone) ----------
+const ring = new THREE.Mesh(
+  new THREE.RingGeometry(0.45, 0.62, 48),
+  new THREE.MeshBasicMaterial({ color: 0x39ff88, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+);
+ring.rotation.x = -Math.PI / 2;
+ring.position.set(0, 0.02, -2.2);
+scene.add(ring);
+const ringDisc = new THREE.Mesh(
+  new THREE.CircleGeometry(0.45, 48),
+  new THREE.MeshBasicMaterial({ color: 0x39ff88, transparent: true, opacity: 0.12, side: THREE.DoubleSide })
+);
+ringDisc.rotation.x = -Math.PI / 2;
+ringDisc.position.set(0, 0.015, -2.2);
+scene.add(ringDisc);
+
+// ---------- grabbable objects ----------
+const grabbables = [];
+function makeGrabbable(geometry, color, position, name) {
+  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.35, metalness: 0.15 });
+  const mesh = new THREE.Mesh(geometry, mat);
+  mesh.position.copy(position);
+  mesh.castShadow = true;
+  // restY = setengah tinggi geometri: ketinggian pusat objek saat diam di
+  // lantai. Dipakai releaseObject() supaya objek yang dilepas "jatuh" ke
+  // lantai (demo ini tanpa simulasi gravitasi — snap ke restY adalah
+  // aproksimasi drop yang jujur, bukan fake physics).
+  geometry.computeBoundingBox();
+  const restY = (geometry.boundingBox.max.y - geometry.boundingBox.min.y) / 2;
+  mesh.userData = { grabbable: true, name, home: position.clone(), baseColor: color, restY };
+  scene.add(mesh);
+  grabbables.push(mesh);
+  return mesh;
+}
+const redCube = makeGrabbable(new THREE.BoxGeometry(0.32, 0.32, 0.32), 0xff4757, new THREE.Vector3(-0.9, 0.16, 0.4), 'Red Cube');
+makeGrabbable(new THREE.SphereGeometry(0.2, 32, 24), 0x2e86ff, new THREE.Vector3(0.9, 0.2, 0.6), 'Blue Sphere');
+makeGrabbable(new THREE.CylinderGeometry(0.16, 0.16, 0.4, 24), 0xffb020, new THREE.Vector3(0.1, 0.2, 1.2), 'Yellow Cylinder');
+
+// ---------- in-world UI panel (3D buttons, ray-clickable) ----------
+function makeLabelTexture(text, fg = '#0b0e14', bg = '#e8ecf4') {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 160;
+  const g = c.getContext('2d');
+  g.fillStyle = bg; g.fillRect(0, 0, 512, 160);
+  g.fillStyle = fg; g.font = 'bold 64px system-ui, sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(text, 256, 84);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const uiButtons = [];
+function makeUIButton(label, position, action) {
+  const btn = new THREE.Mesh(
+    new THREE.BoxGeometry(0.9, 0.28, 0.06),
+    new THREE.MeshStandardMaterial({ map: makeLabelTexture(label) })
+  );
+  btn.position.copy(position);
+  btn.userData = { uiButton: true, label, action };
+  scene.add(btn);
+  uiButtons.push(btn);
+  return btn;
+}
+const panel = new THREE.Group();
+panel.position.set(0, 1.5, -3.4);
+scene.add(panel);
+const panelBack = new THREE.Mesh(
+  new THREE.BoxGeometry(3.2, 1.0, 0.05),
+  new THREE.MeshStandardMaterial({ color: 0x121826, roughness: 0.8 })
+);
+panel.add(panelBack);
+function panelButton(label, x, action) {
+  const b = makeUIButton(label, new THREE.Vector3(x, 0, 0.05), action);
+  panel.add(b);
+  return b;
+}
+panelButton('RESET', -1.0, resetScene);
+panelButton('COLOR', 0.0, randomizeColors);
+panelButton('+ CUBE', 1.0, spawnCube);
+
+// Score board in-world (canvas texture, update on score change)
+const scoreCanvas = document.createElement('canvas');
+scoreCanvas.width = 512; scoreCanvas.height = 128;
+const scoreCtx = scoreCanvas.getContext('2d');
+const scoreTex = new THREE.CanvasTexture(scoreCanvas);
+scoreTex.colorSpace = THREE.SRGBColorSpace;
+function drawScoreBoard() {
+  scoreCtx.fillStyle = '#121826'; scoreCtx.fillRect(0, 0, 512, 128);
+  scoreCtx.fillStyle = '#7dff9e'; scoreCtx.font = 'bold 56px system-ui, sans-serif';
+  scoreCtx.textAlign = 'center'; scoreCtx.textBaseline = 'middle';
+  scoreCtx.fillText(`SCORE  ${score} / 3`, 256, 66);
+  scoreTex.needsUpdate = true;
+}
+const scoreBoard = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.6, 0.4),
+  new THREE.MeshBasicMaterial({ map: scoreTex })
+);
+scoreBoard.position.set(0, 2.5, -3.4);
+scene.add(scoreBoard);
+
+// ---------- game state ----------
+let score = 0;
+let scoredForCube = false; // cegah score dobel sebelum reset
+const toastEl = document.getElementById('toast');
+let toastTimer = null;
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.style.opacity = '1';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.style.opacity = '0'; }, 2200);
+}
+function updateScore() {
+  document.getElementById('score').textContent = score;
+  drawScoreBoard();
+}
+// --- Deteksi target zone (FIX 30 Nov 2026, bug laporan Sayid) ---
+// Ring visual: RingGeometry(0.45, 0.62) — pita hijau di radius 0.45–0.62.
+// Radius deteksi HARUS mencakup pita itu (+ sedikit margin), kalau tidak
+// kubus yang terlihat "di dalam ring" justru tidak terhitung.
+// Syarat Y: kubus harus diam di lantai (restY 0.16), bukan melayang di
+// ketinggian tangan — dicegah false-positive saat kubus dibawa melintas.
+const RING_OUTER_RADIUS = 0.62; // radius luar ring visual
+const DETECT_RADIUS = 0.65;     // sedikit lebih besar dari visual (adil)
+const REST_Y_MAX = 0.5;         // kubus di lantai: y = 0.16; dipegang: y ~1.45
+function checkTarget() {
+  // Kubus merah di dalam ring target + menyentuh lantai = skor
+  const p = redCube.position;
+  const dx = p.x - ring.position.x, dz = p.z - ring.position.z;
+  const inside = Math.hypot(dx, dz) < DETECT_RADIUS && p.y < REST_Y_MAX;
+  if (inside && !scoredForCube) {
+    scoredForCube = true;
+    score = Math.min(score + 1, 3);
+    updateScore();
+    toast('MASUK! Kubus merah di dalam ring. +1');
+    ring.material.color.set(0x7dff9e);
+    ringDisc.material.opacity = 0.45; // ring menyala: feedback visual langsung
+  }
+  if (!inside) {
+    ring.material.color.set(0x39ff88);
+    ringDisc.material.opacity = 0.12;
+  }
+}
+function resetScene() {
+  for (const o of grabbables) {
+    if (o.parent !== scene) scene.attach(o); // lepas dari tangan dulu
+    o.position.copy(o.userData.home);
+    o.rotation.set(0, 0, 0);
+    o.material.color.set(o.userData.baseColor);
+  }
+  scoredForCube = false;
+  ring.material.color.set(0x39ff88);
+  ringDisc.material.opacity = 0.12;
+  rig.position.set(0, 0, 3.2);
+  rig.rotation.y = 0;
+  toast('Scene direset.');
+}
+function randomizeColors() {
+  for (const o of grabbables) {
+    o.material.color.setHSL(Math.random(), 0.75, 0.55);
+  }
+  toast('Warna objek diacak.');
+}
+let extraCubes = 0;
+function spawnCube() {
+  if (extraCubes >= 3) { toast('Maksimal 3 kubus tambahan.'); return; }
+  extraCubes++;
+  const c = makeGrabbable(
+    new THREE.BoxGeometry(0.26, 0.26, 0.26),
+    0xb678ff,
+    new THREE.Vector3(-1.4 + extraCubes * 0.5, 0.13, -0.6),
+    'Extra Cube ' + extraCubes
+  );
+  c.userData.home = c.position.clone();
+  toast('Kubus ungu muncul! (bisa di-grab)');
+}
+drawScoreBoard();
+
+// ---------- interaction: grab / teleport / UI ----------
+const raycaster = new THREE.Raycaster();
+const tempMatrix = new THREE.Matrix4();
+const held = new Map(); // controller-or-pointer -> grabbed mesh
+
+function raycastFrom(origin, direction) {
+  raycaster.set(origin, direction);
+  const hits = raycaster.intersectObjects([...grabbables, ...uiButtons, floor], false);
+  return hits[0] || null;
+}
+function grabObject(hand, mesh) {
+  hand.attach(mesh); // parent ke tangan (controller / anchor kamera)
+  mesh.position.set(0, 0, -0.35); // genggam 35cm di depan tangan
+  mesh.rotation.set(0, 0, 0);
+  held.set(hand, mesh);
+}
+function releaseObject(hand) {
+  const mesh = held.get(hand);
+  if (!mesh) return;
+  scene.attach(mesh); // kembali ke world, posisi world dipertahankan
+  // FIX 30 Nov 2026 (bug Sayid): tanpa gravitasi, kubus yang dilepas
+  // sebelumnya melayang di ketinggian tangan (y ~1.45) sehingga syarat
+  // checkTarget() (y < 0.5) tidak pernah terpenuhi di mode desktop.
+  // Sekarang objek "jatuh" ke lantai saat dilepas (snap ke restY).
+  mesh.position.y = mesh.userData.restY ?? 0.16;
+  held.delete(hand);
+  checkTarget();
+}
+function tryGrabFromRay(hand, origin, direction) {
+  const hit = raycastFrom(origin, direction);
+  if (!hit) return false;
+  const obj = hit.object;
+  if (obj.userData.uiButton) { obj.userData.action(); return true; }
+  if (obj.userData.grabbable && !held.has(hand)) { grabObject(hand, obj); return true; }
+  return false;
+}
+function teleportTo(origin, direction) {
+  raycaster.set(origin, direction);
+  const hit = raycaster.intersectObject(floor, false);
+  if (!hit) return false;
+  rig.position.x = hit.point.x;
+  rig.position.z = hit.point.z;
+  toast('Teleport!');
+  return true;
+}
+
+// --- VR controllers ---
+const controllers = [];
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('connected', (e) => { c.userData.handedness = e.data.handedness; });
+  c.addEventListener('selectstart', () => {
+    tempMatrix.identity().extractRotation(c.matrixWorld);
+    const dir = new THREE.Vector3(0, 0, -1).applyMatrix4(tempMatrix);
+    const origin = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld);
+    tryGrabFromRay(c, origin, dir);
+  });
+  c.addEventListener('selectend', () => releaseObject(c));
+  c.addEventListener('squeezestart', () => {
+    tempMatrix.identity().extractRotation(c.matrixWorld);
+    const dir = new THREE.Vector3(0, 0, -1).applyMatrix4(tempMatrix);
+    const origin = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld);
+    teleportTo(origin, dir);
+  });
+  // laser pointer visual
+  const laserGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -4),
+  ]);
+  const laser = new THREE.Line(laserGeo, new THREE.LineBasicMaterial({ color: 0x7dff9e, transparent: true, opacity: 0.6 }));
+  laser.name = 'laser';
+  c.add(laser);
+  // grip visual kecil
+  const grip = new THREE.Mesh(
+    new THREE.BoxGeometry(0.06, 0.06, 0.14),
+    new THREE.MeshStandardMaterial({ color: 0xdfe6f2 })
+  );
+  c.add(grip);
+  rig.add(c);
+  controllers.push(c);
+}
+
+// --- Desktop fallback controls ---
+const keys = {};
+let yaw = 0, pitch = 0, dragging = false, lastX = 0, lastY = 0;
+const desktopHand = new THREE.Object3D(); // anchor grab di depan kamera
+desktopHand.position.set(0, -0.15, -0.5);
+camera.add(desktopHand);
+// NOTE: kamera TIDAK di-add ke scene — ia anak dari `rig` (yang sudah di
+// scene). Menambahkannya ke scene akan melepasnya dari rig dan teleport
+// (yang menggerakkan rig) tidak akan menggerakkan kamera.
+
+// Debug/test handle (read-only state + fungsi game yang sudah ada).
+// Dipakai Playwright untuk verifikasi fungsional; bukan cheat gameplay.
+window.__demo = { scene, camera, rig, redCube, ring, ringDisc, grabbables, uiButtons, held,
+  get score() { return score; }, checkTarget, resetScene, teleportTo };
+
+window.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') resetScene();
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+renderer.domElement.addEventListener('mousedown', (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+});
+window.addEventListener('mouseup', (e) => {
+  if (!dragging) return;
+  dragging = false;
+  // klik (bukan drag): coba grab / UI / teleport
+  if (Math.abs(e.clientX - lastX) < 6 && Math.abs(e.clientY - lastY) < 6) {
+    handleDesktopClick(e.clientX, e.clientY);
+  }
+});
+window.addEventListener('mousemove', (e) => {
+  if (!dragging || renderer.xr.isPresenting) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  yaw -= dx * 0.003;
+  pitch = THREE.MathUtils.clamp(pitch - dy * 0.003, -1.4, 1.4);
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+});
+function handleDesktopClick(x, y) {
+  const ndc = new THREE.Vector2(
+    (x / window.innerWidth) * 2 - 1,
+    -(y / window.innerHeight) * 2 + 1
+  );
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObjects([...grabbables, ...uiButtons, floor], false);
+  if (!hits.length) return;
+  const obj = hits[0].object;
+  if (obj.userData.uiButton) { obj.userData.action(); return; }
+  if (obj.userData.grabbable) {
+    if (held.get(desktopHand) === obj) { releaseObject(desktopHand); }
+    else if (!held.has(desktopHand)) { grabObject(desktopHand, obj); }
+    return;
+  }
+  if (obj.userData.isFloor) {
+    rig.position.x = hits[0].point.x;
+    rig.position.z = hits[0].point.z;
+  }
+}
+
+// ---------- VR button ----------
+const vrBtn = document.getElementById('vrBtn');
+async function setupVRButton() {
+  if (!('xr' in navigator)) {
+    vrBtn.textContent = 'WebXR tidak didukung browser ini — mode desktop aktif';
+    vrBtn.disabled = true;
+    return;
+  }
+  try {
+    const supported = await navigator.xr.isSessionSupported('immersive-vr');
+    if (!supported) {
+      vrBtn.textContent = 'Tidak ada headset VR terdeteksi — mode desktop aktif';
+      vrBtn.disabled = true;
+      return;
+    }
+    vrBtn.disabled = false;
+    vrBtn.textContent = 'Enter VR';
+    vrBtn.addEventListener('click', async () => {
+      try {
+        const session = await navigator.xr.requestSession('immersive-vr', {
+          optionalFeatures: ['local-floor', 'bounded-floor'],
+        });
+        await renderer.xr.setSession(session);
+        vrBtn.style.display = 'none';
+        session.addEventListener('end', () => { vrBtn.style.display = ''; });
+      } catch (err) {
+        toast('Gagal masuk VR: ' + err.message);
+      }
+    });
+  } catch {
+    vrBtn.textContent = 'WebXR tidak tersedia — mode desktop aktif';
+    vrBtn.disabled = true;
+  }
+}
+setupVRButton();
+
+// ---------- main loop ----------
+const clock = new THREE.Clock();
+const moveSpeed = 2.2;
+function animate() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  // animasi ringan: ring berdenyut, objek mengambang halus
+  const t = clock.elapsedTime;
+  ring.scale.setScalar(1 + Math.sin(t * 2.4) * 0.05);
+  targetGlow.intensity = 1.0 + Math.sin(t * 2.4) * 0.35;
+
+  // FIX 30 Nov 2026: deteksi target tiap frame — skor dihitung baik saat
+  // drop (lepas) maupun saat kubus sudah diam di dalam ring lewat jalur
+  // apa pun, bukan hanya di event release.
+  checkTarget();
+
+  // gerak WASD (desktop, hanya saat tidak di VR)
+  if (!renderer.xr.isPresenting) {
+    const fwd = new THREE.Vector3();
+    camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+    const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).negate();
+    const move = new THREE.Vector3();
+    if (keys['KeyW'] || keys['ArrowUp']) move.add(fwd);
+    if (keys['KeyS'] || keys['ArrowDown']) move.sub(fwd);
+    if (keys['KeyD'] || keys['ArrowRight']) move.add(right);
+    if (keys['KeyA'] || keys['ArrowLeft']) move.sub(right);
+    if (move.lengthSq() > 0) {
+      move.normalize().multiplyScalar(moveSpeed * dt);
+      rig.position.add(move);
+      // batasi di dalam ruangan
+      rig.position.x = THREE.MathUtils.clamp(rig.position.x, -5.4, 5.4);
+      rig.position.z = THREE.MathUtils.clamp(rig.position.z, -5.4, 5.4);
+    }
+  }
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(animate);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+</script>
+</body>
+</html>
